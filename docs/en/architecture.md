@@ -1,57 +1,17 @@
-# 📥 Ingest Architecture: High-Throughput Telemetry Gateway
+# Ingest Worker Architecture
 
-The **Aegis AI Ingest Worker** is the high-performance "Ingestion Layer" of the platform. Written in **Rust** to handle massive concurrency with zero-copy efficiency, it serves as the entry point for all telemetry streamed from external Agents.
+The Ingest worker is a **Rust Temporal worker** on the fixed `INGEST_TASK_QUEUE`. It is not an agent-facing gRPC server.
 
----
+## Flow
 
-## 🏗️ Core Design Principles
+1. The Brain starts `IngestTopologyWorkflow` after an agent reports `UPLOAD_COMPLETE`, with bucket, key, agent and company as arguments.
+2. An activity downloads the topology JSON from MinIO (using the configured `MINIO_BUCKET`).
+3. The payload is written to ClickHouse, then to Neo4j (see [the graph](../Brain/neo4j-graph.md)).
 
-The Ingest Worker is built for **reliability**, **throughput**, and **data integrity**:
+## Properties
 
-1. **Memory Safety**: Leveraging Rust to prevent buffer overflows and race conditions in the high-intensity data path.
-2. **Two-Stage Ingestion**:
-   - **Hot Buffer (Redis)**: incoming events are immediately pushed to Redis for real-time alerting and deduplication.
-   - **Batch Write (ClickHouse)**: Events are consolidated into optimized batches (~10,000 events) for massive OLAP ingestion performance in ClickHouse.
-3. **mTLS Termination**: Acts as the secure terminus for bi-directional gRPC streams from thousands of Agents.
-
----
-
-## 🔐 Secure Communication (mTLS)
-
-The Ingest layer enforces strict **Mutual TLS (mTLS)** for all connections:
-
-- **Certificate Validation**: The Ingest server verifies the Agent's client certificate against the Internal Root CA.
-- **Bi-directional Trust**: Communication only proceeds if both the Agent and the Ingest server prove their cryptographic identity.
-- **Identity Enforcement**: The worker validates the `Common Name` or `SAN` of the Agent to ensure it belongs to an authorized client workspace.
-
----
-
-## 🌊 Dynamic Scaling (KEDA)
-
-The Ingest pool is managed by **KEDA** (Kubernetes Event-Driven Autoscaling) to handle ingestion spikes:
-
-- **Queue-Awareness**: KEDA polls the Redis ingestion queue length.
-- **Rapid Scale-UP**: When queue size exceeds the safety threshold, KEDA spins up more Ingest workers to process the backlog.
-- **Cost Efficiency**: Scales down to a minimal baseline when traffic is low.
-
-```mermaid
-graph LR
-    Agents[Aegis Agents] -- "gRPC / mTLS" --> Nginx[Nginx Ingress]
-    Nginx -- "Ingress" --> Ingest[Ingest Worker (Rust)]
-    Ingest -- "Push" --> Redis[(Redis Hot-Buffer)]
-    Ingest -- "Batch Write" --> ClickHouse[(ClickHouse OLAP)]
-    Redis -- "Queue Length" --> KEDA[KEDA Operator]
-    KEDA -- "Scale" --> Ingest
-```
-
----
-
-## ⚙️ Technical Specifications
-
-- **Throughput Capability**: > 10,000 Events Per Second (EPS) per CPU core.
-- **Serialization**: Protobuf-v3 (via Tonic/Prost).
-- **Persistence**: ClickHouse (via `clickhouse-rs`) and Redis (via `redis-rs`).
-
----
-
-*Aegis AI Telemetry & Data Engineering — 2026*
+- Tenant context comes from the workflow arguments supplied by Brain, not from certificate names or incoming gRPC metadata. There is no Redis hot-buffer path; Redis alone is not an implemented dependency of this flow.
+- TLS and mTLS settings apply to the worker's **Temporal client** and are disabled by default.
+- A separate batching helper uses batches of 1,000 events or 1 second. It is not wired into the main topology workflow.
+- Neo4j writes use scoped `MERGE`; ClickHouse inserts can duplicate on retry.
+- No throughput figure is claimed: there is no benchmark behind a events-per-second number. Autoscaling with KEDA is declared in the Infra repository and not verified here.

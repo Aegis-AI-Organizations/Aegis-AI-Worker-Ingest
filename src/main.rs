@@ -183,19 +183,16 @@ async fn init_clickhouse(client: &clickhouse::Client) -> anyhow::Result<()> {
     let ddl = "
         CREATE TABLE IF NOT EXISTS system_events (
             agent_id String,
-            company_id String,
+            workspace_id String,
             event_type String,
             source String,
             message String,
             value Float64,
             timestamp DateTime
         ) ENGINE = MergeTree()
-        ORDER BY (company_id, agent_id, event_type, timestamp, source)
+        ORDER BY (workspace_id, agent_id, event_type, timestamp, source)
     ";
-    let migrations = [
-        "ALTER TABLE system_events ADD COLUMN IF NOT EXISTS agent_id String",
-        "ALTER TABLE system_events ADD COLUMN IF NOT EXISTS company_id String",
-    ];
+    let migrations = ["ALTER TABLE system_events ADD COLUMN IF NOT EXISTS agent_id String"];
 
     let mut retries = 5;
     let mut attempt = 1;
@@ -207,6 +204,7 @@ async fn init_clickhouse(client: &clickhouse::Client) -> anyhow::Result<()> {
                     println!("Applying ClickHouse migration: {}", migration);
                     client.query(migration).execute().await?;
                 }
+                migrate_company_id_to_workspace_id(client).await?;
                 println!("Successfully initialized ClickHouse system_events table.");
                 return Ok(());
             }
@@ -224,6 +222,106 @@ async fn init_clickhouse(client: &clickhouse::Client) -> anyhow::Result<()> {
     Err(anyhow::anyhow!(
         "Could not initialize ClickHouse after several retries"
     ))
+}
+
+/// `ALTER TABLE ... RENAME COLUMN` is rejected by ClickHouse
+/// (`ALTER_OF_COLUMN_IS_FORBIDDEN`) when the column is part of the table's
+/// sorting key, which `company_id`/`workspace_id` is here — confirmed
+/// empirically against `clickhouse/clickhouse-server:24.8-alpine`. This
+/// migrates by building a replacement table with the new column name and
+/// swapping it into place, instead.
+///
+/// Runs on every worker startup (see `init_clickhouse`), so it must be
+/// idempotent: once `workspace_id` exists, every subsequent call is a
+/// no-op. It deliberately does not drop the pre-migration table — that is
+/// left for a human to verify and remove by hand after the swap.
+async fn migrate_company_id_to_workspace_id(client: &clickhouse::Client) -> anyhow::Result<()> {
+    let workspace_id_exists: u64 = client
+        .query(
+            "SELECT count() FROM system.columns WHERE table = ? AND database = currentDatabase() AND name = 'workspace_id'",
+        )
+        .bind("system_events")
+        .fetch_one()
+        .await
+        .unwrap_or(0);
+    if workspace_id_exists > 0 {
+        return Ok(());
+    }
+
+    let company_id_exists: u64 = client
+        .query(
+            "SELECT count() FROM system.columns WHERE table = ? AND database = currentDatabase() AND name = 'company_id'",
+        )
+        .bind("system_events")
+        .fetch_one()
+        .await
+        .unwrap_or(0);
+    if company_id_exists == 0 {
+        // Neither column exists, which should be unreachable: the
+        // CREATE TABLE IF NOT EXISTS above guarantees workspace_id on a
+        // fresh table. Nothing to migrate.
+        return Ok(());
+    }
+
+    println!(
+        "Migrating system_events.company_id to workspace_id via table swap \
+         (RENAME COLUMN is forbidden on sorting-key columns on this ClickHouse version)..."
+    );
+
+    client
+        .query(
+            "CREATE TABLE system_events_new (
+                agent_id String,
+                workspace_id String,
+                event_type String,
+                source String,
+                message String,
+                value Float64,
+                timestamp DateTime
+            ) ENGINE = MergeTree()
+            ORDER BY (workspace_id, agent_id, event_type, timestamp, source)",
+        )
+        .execute()
+        .await?;
+
+    if let Err(e) = client
+        .query(
+            "INSERT INTO system_events_new (agent_id, workspace_id, event_type, source, message, value, timestamp)
+             SELECT agent_id, company_id, event_type, source, message, value, timestamp FROM system_events",
+        )
+        .execute()
+        .await
+    {
+        eprintln!(
+            "Critical: ClickHouse table-swap migration created system_events_new but failed to \
+             backfill it from system_events ({e}). system_events still has company_id; \
+             system_events_new exists and may be empty or partially filled — inspect both \
+             tables by hand before restarting the worker again."
+        );
+        return Err(e.into());
+    }
+
+    if let Err(e) = client
+        .query("RENAME TABLE system_events TO system_events_old, system_events_new TO system_events")
+        .execute()
+        .await
+    {
+        eprintln!(
+            "Critical: ClickHouse table-swap migration backfilled system_events_new but failed \
+             to swap it into place ({e}). system_events (with company_id) and system_events_new \
+             (with workspace_id, fully backfilled) both exist — inspect by hand before \
+             restarting the worker again."
+        );
+        return Err(e.into());
+    }
+
+    println!(
+        "Migrated system_events to workspace_id. The pre-migration table is preserved as \
+         system_events_old for manual verification — drop it by hand once you've confirmed row \
+         counts and data match; this migration never does so automatically."
+    );
+
+    Ok(())
 }
 
 #[tokio::main]

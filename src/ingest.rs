@@ -51,7 +51,7 @@ pub struct BatchedEvent {
 #[derive(clickhouse::Row, serde::Serialize)]
 pub struct ClickHouseEventRow {
     pub agent_id: String,
-    pub company_id: String,
+    pub workspace_id: String,
     pub event_type: String,
     pub source: String,
     pub message: String,
@@ -112,7 +112,7 @@ pub async fn flush_batch(batch: &mut Vec<BatchedEvent>, client: &clickhouse::Cli
             };
             ClickHouseEventRow {
                 agent_id: "".to_string(),
-                company_id: "".to_string(),
+                workspace_id: "".to_string(),
                 event_type,
                 source,
                 message,

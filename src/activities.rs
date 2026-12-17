@@ -55,9 +55,9 @@ impl IngestActivities {
         _ctx: ActivityContext,
         payload_json: String,
         agent_id: String,
-        company_id: String,
+        workspace_id: String,
     ) -> Result<(), ActivityError> {
-        self.write_telemetry_to_clickhouse_impl(payload_json, agent_id, company_id)
+        self.write_telemetry_to_clickhouse_impl(payload_json, agent_id, workspace_id)
             .await
     }
 
@@ -67,9 +67,9 @@ impl IngestActivities {
         _ctx: ActivityContext,
         payload_json: String,
         agent_id: String,
-        company_id: String,
+        workspace_id: String,
     ) -> Result<(), ActivityError> {
-        self.write_graph_to_neo4j_impl(payload_json, agent_id, company_id)
+        self.write_graph_to_neo4j_impl(payload_json, agent_id, workspace_id)
             .await
     }
 }
@@ -100,7 +100,7 @@ impl IngestActivities {
         &self,
         payload_json: String,
         agent_id: String,
-        company_id: String,
+        workspace_id: String,
     ) -> Result<(), ActivityError> {
         let payload: NetworkTopologyPayload = serde_json::from_str(&payload_json)
             .map_err(|e| anyhow::anyhow!("Failed to parse topology JSON: {}", e))?;
@@ -115,7 +115,7 @@ impl IngestActivities {
         for host in &payload.hosts {
             rows.push(ClickHouseEventRow {
                 agent_id: agent_id.clone(),
-                company_id: company_id.clone(),
+                workspace_id: workspace_id.clone(),
                 event_type: "Host".to_string(),
                 source: host.hostname.clone(),
                 message: format!("Host online (ip_addresses: {:?})", host.ip_addresses),
@@ -126,7 +126,7 @@ impl IngestActivities {
             for container in &host.containers {
                 rows.push(ClickHouseEventRow {
                     agent_id: agent_id.clone(),
-                    company_id: company_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     event_type: "Container".to_string(),
                     source: container.name.clone(),
                     message: format!(
@@ -148,7 +148,7 @@ impl IngestActivities {
             for process in &host.processes {
                 rows.push(ClickHouseEventRow {
                     agent_id: agent_id.clone(),
-                    company_id: company_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     event_type: "Process".to_string(),
                     source: process.name.clone(),
                     message: format!(
@@ -164,7 +164,7 @@ impl IngestActivities {
         for route in &payload.routes {
             rows.push(ClickHouseEventRow {
                 agent_id: agent_id.clone(),
-                company_id: company_id.clone(),
+                workspace_id: workspace_id.clone(),
                 event_type: "Route".to_string(),
                 source: route.source_name.clone(),
                 message: format!(
@@ -208,14 +208,14 @@ impl IngestActivities {
         &self,
         payload_json: String,
         agent_id: String,
-        company_id: String,
+        workspace_id: String,
     ) -> Result<(), ActivityError> {
         let payload: NetworkTopologyPayload = serde_json::from_str(&payload_json)
             .map_err(|e| anyhow::anyhow!("Failed to parse topology JSON: {}", e))?;
 
         let started_at = Instant::now();
         let (statements, node_count) =
-            build_neo4j_topology_statements(&payload, &agent_id, &company_id);
+            build_neo4j_topology_statements(&payload, &agent_id, &workspace_id);
 
         if !statements.is_empty() {
             let statement_count = statements.len();
@@ -268,7 +268,7 @@ impl IngestActivities {
 pub fn build_neo4j_topology_statements(
     payload: &NetworkTopologyPayload,
     agent_id: &str,
-    company_id: &str,
+    workspace_id: &str,
 ) -> (Vec<Neo4jStatement>, usize) {
     let mut hosts = Vec::new();
     let mut containers = Vec::new();
@@ -287,26 +287,26 @@ pub fn build_neo4j_topology_statements(
     let mut route_targets = Vec::new();
 
     for host in &payload.hosts {
-        let host_id = scoped_topology_id(company_id, agent_id, &host.id);
+        let host_id = scoped_topology_id(workspace_id, agent_id, &host.id);
         hosts.push(json!({
             "id": host_id,
             "rawId": host.id,
             "agentId": agent_id,
-            "companyId": company_id,
+            "workspaceId": workspace_id,
             "hostname": host.hostname,
             "ipAddresses": host.ip_addresses,
         }));
 
         for process in &host.processes {
             let process_id = scoped_topology_id(
-                company_id,
+                workspace_id,
                 agent_id,
                 &format!("{}-proc-{}", host.id, process.pid),
             );
             processes.push(json!({
                 "id": process_id,
                 "agentId": agent_id,
-                "companyId": company_id,
+                "workspaceId": workspace_id,
                 "pid": process.pid,
                 "name": process.name,
                 "commandLine": process.command_line,
@@ -319,13 +319,13 @@ pub fn build_neo4j_topology_statements(
         }
 
         for container in &host.containers {
-            let container_id = scoped_topology_id(company_id, agent_id, &container.id);
+            let container_id = scoped_topology_id(workspace_id, agent_id, &container.id);
             container_name_to_id.insert(container.name.to_ascii_lowercase(), container_id.clone());
             containers.push(json!({
                 "id": container_id,
                 "rawId": container.id,
                 "agentId": agent_id,
-                "companyId": company_id,
+                "workspaceId": workspace_id,
                 "name": container.name,
                 "image": container.image,
                 "imageVersion": container.image_version,
@@ -349,10 +349,10 @@ pub fn build_neo4j_topology_statements(
             for network in &container.networks {
                 container_networks.push(json!({
                         "containerId": container_id,
-                        "networkId": scoped_topology_id(company_id, agent_id, &format!("network:{}", network)),
+                        "networkId": scoped_topology_id(workspace_id, agent_id, &format!("network:{}", network)),
                         "network": network,
                         "agentId": agent_id,
-                        "companyId": company_id,
+                        "workspaceId": workspace_id,
                     }));
             }
             for (key, value) in &container.env {
@@ -364,14 +364,14 @@ pub fn build_neo4j_topology_statements(
 
             for process in &container.processes {
                 let process_id = scoped_topology_id(
-                    company_id,
+                    workspace_id,
                     agent_id,
                     &format!("{}-proc-{}", container.id, process.pid),
                 );
                 processes.push(json!({
                     "id": process_id,
                     "agentId": agent_id,
-                    "companyId": company_id,
+                    "workspaceId": workspace_id,
                     "pid": process.pid,
                     "name": process.name,
                     "commandLine": process.command_line,
@@ -399,13 +399,13 @@ pub fn build_neo4j_topology_statements(
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "none".to_string())
         );
-        let route_id = scoped_topology_id(company_id, agent_id, &route_raw_id);
+        let route_id = scoped_topology_id(workspace_id, agent_id, &route_raw_id);
 
         routes.push(json!({
             "id": route_id,
             "rawId": route_raw_id,
             "agentId": agent_id,
-            "companyId": company_id,
+            "workspaceId": workspace_id,
             "kind": route.kind,
             "sourceKind": route.source_kind,
             "sourceName": route.source_name,
@@ -434,14 +434,14 @@ pub fn build_neo4j_topology_statements(
             route.target_namespace.clone().unwrap_or_default(),
             route.target_name
         );
-        let source_id = scoped_topology_id(company_id, agent_id, &source_raw_id);
-        let target_id = scoped_topology_id(company_id, agent_id, &target_raw_id);
+        let source_id = scoped_topology_id(workspace_id, agent_id, &source_raw_id);
+        let target_id = scoped_topology_id(workspace_id, agent_id, &target_raw_id);
 
         route_endpoints.push(json!({
             "id": source_id,
             "rawId": source_raw_id,
             "agentId": agent_id,
-            "companyId": company_id,
+            "workspaceId": workspace_id,
             "kind": route.source_kind,
             "name": route.source_name,
             "namespace": route.source_namespace,
@@ -450,7 +450,7 @@ pub fn build_neo4j_topology_statements(
             "id": target_id,
             "rawId": target_raw_id,
             "agentId": agent_id,
-            "companyId": company_id,
+            "workspaceId": workspace_id,
             "kind": route.target_kind,
             "name": route.target_name,
             "namespace": route.target_namespace,
@@ -476,12 +476,12 @@ pub fn build_neo4j_topology_statements(
                 .unwrap_or_default(),
             schema.database_name.clone().unwrap_or_default()
         );
-        let schema_id = scoped_topology_id(company_id, agent_id, &schema_raw_id);
+        let schema_id = scoped_topology_id(workspace_id, agent_id, &schema_raw_id);
         let source_container_graph_id = if schema.source_container_id.is_empty() {
             None
         } else {
             Some(scoped_topology_id(
-                company_id,
+                workspace_id,
                 agent_id,
                 &schema.source_container_id,
             ))
@@ -491,7 +491,7 @@ pub fn build_neo4j_topology_statements(
             "id": schema_id.clone(),
             "rawId": schema_raw_id,
             "agentId": agent_id,
-            "companyId": company_id,
+            "workspaceId": workspace_id,
             "engine": schema.engine,
             "host": schema.host,
             "port": schema.port,
@@ -516,21 +516,21 @@ pub fn build_neo4j_topology_statements(
 
     if !hosts.is_empty() {
         statements.push(Neo4jStatement {
-                statement: "UNWIND $hosts AS host MERGE (h:Host {id: host.id}) SET h.rawId = host.rawId, h.agentId = host.agentId, h.companyId = host.companyId, h.hostname = host.hostname, h.ipAddresses = host.ipAddresses".to_string(),
+                statement: "UNWIND $hosts AS host MERGE (h:Host {id: host.id}) SET h.rawId = host.rawId, h.agentId = host.agentId, h.workspaceId = host.workspaceId, h.hostname = host.hostname, h.ipAddresses = host.ipAddresses".to_string(),
                 parameters: json!({ "hosts": hosts }),
             });
     }
 
     if !containers.is_empty() {
         statements.push(Neo4jStatement {
-                statement: "UNWIND $containers AS container MERGE (c:Container {id: container.id}) SET c.rawId = container.rawId, c.agentId = container.agentId, c.companyId = container.companyId, c.name = container.name, c.image = container.image, c.imageVersion = container.imageVersion, c.imageHash = container.imageHash, c.imageSha256 = container.imageSha256, c.imageArchiveRef = container.imageArchiveRef, c.imageArchiveObject = container.imageArchiveObject, c.env = container.env, c.labels = container.labels, c.networks = container.networks, c.ports = container.ports, c.exposedPorts = container.exposedPorts, c.privileged = container.privileged, c.runAsRoot = container.runAsRoot, c.sensitiveVolumes = container.sensitiveVolumes".to_string(),
+                statement: "UNWIND $containers AS container MERGE (c:Container {id: container.id}) SET c.rawId = container.rawId, c.agentId = container.agentId, c.workspaceId = container.workspaceId, c.name = container.name, c.image = container.image, c.imageVersion = container.imageVersion, c.imageHash = container.imageHash, c.imageSha256 = container.imageSha256, c.imageArchiveRef = container.imageArchiveRef, c.imageArchiveObject = container.imageArchiveObject, c.env = container.env, c.labels = container.labels, c.networks = container.networks, c.ports = container.ports, c.exposedPorts = container.exposedPorts, c.privileged = container.privileged, c.runAsRoot = container.runAsRoot, c.sensitiveVolumes = container.sensitiveVolumes".to_string(),
                 parameters: json!({ "containers": containers }),
             });
     }
 
     if !processes.is_empty() {
         statements.push(Neo4jStatement {
-                statement: "UNWIND $processes AS process MERGE (p:Process {id: process.id}) SET p.agentId = process.agentId, p.companyId = process.companyId, p.name = process.name, p.commandLine = process.commandLine, p.user = process.user, p.pid = process.pid".to_string(),
+                statement: "UNWIND $processes AS process MERGE (p:Process {id: process.id}) SET p.agentId = process.agentId, p.workspaceId = process.workspaceId, p.name = process.name, p.commandLine = process.commandLine, p.user = process.user, p.pid = process.pid".to_string(),
                 parameters: json!({ "processes": processes }),
             });
     }
@@ -557,7 +557,7 @@ pub fn build_neo4j_topology_statements(
     }
     if !container_networks.is_empty() {
         statements.push(Neo4jStatement {
-                statement: "UNWIND $relations AS relation MERGE (n:Network {id: relation.networkId}) SET n.name = relation.network, n.agentId = relation.agentId, n.companyId = relation.companyId WITH relation, n MATCH (c:Container {id: relation.containerId}) MERGE (c)-[:CONNECTED_TO]->(n)".to_string(),
+                statement: "UNWIND $relations AS relation MERGE (n:Network {id: relation.networkId}) SET n.name = relation.network, n.agentId = relation.agentId, n.workspaceId = relation.workspaceId WITH relation, n MATCH (c:Container {id: relation.containerId}) MERGE (c)-[:CONNECTED_TO]->(n)".to_string(),
                 parameters: json!({ "relations": container_networks }),
             });
     }
@@ -595,14 +595,14 @@ pub fn build_neo4j_topology_statements(
 
     if !routes.is_empty() {
         statements.push(Neo4jStatement {
-                statement: "UNWIND $routes AS route MERGE (r:Route {id: route.id}) SET r.rawId = route.rawId, r.agentId = route.agentId, r.companyId = route.companyId, r.kind = route.kind, r.sourceKind = route.sourceKind, r.sourceName = route.sourceName, r.sourceNamespace = route.sourceNamespace, r.targetKind = route.targetKind, r.targetName = route.targetName, r.targetNamespace = route.targetNamespace, r.host = route.host, r.path = route.path, r.pathType = route.pathType, r.protocol = route.protocol, r.sourcePort = route.sourcePort, r.targetPort = route.targetPort, r.publishedPort = route.publishedPort".to_string(),
+                statement: "UNWIND $routes AS route MERGE (r:Route {id: route.id}) SET r.rawId = route.rawId, r.agentId = route.agentId, r.workspaceId = route.workspaceId, r.kind = route.kind, r.sourceKind = route.sourceKind, r.sourceName = route.sourceName, r.sourceNamespace = route.sourceNamespace, r.targetKind = route.targetKind, r.targetName = route.targetName, r.targetNamespace = route.targetNamespace, r.host = route.host, r.path = route.path, r.pathType = route.pathType, r.protocol = route.protocol, r.sourcePort = route.sourcePort, r.targetPort = route.targetPort, r.publishedPort = route.publishedPort".to_string(),
                 parameters: json!({ "routes": routes }),
             });
     }
 
     if !route_endpoints.is_empty() {
         statements.push(Neo4jStatement {
-                statement: "UNWIND $endpoints AS endpoint MERGE (e:RouteEndpoint {id: endpoint.id}) SET e.rawId = endpoint.rawId, e.agentId = endpoint.agentId, e.companyId = endpoint.companyId, e.kind = endpoint.kind, e.name = endpoint.name, e.namespace = endpoint.namespace".to_string(),
+                statement: "UNWIND $endpoints AS endpoint MERGE (e:RouteEndpoint {id: endpoint.id}) SET e.rawId = endpoint.rawId, e.agentId = endpoint.agentId, e.workspaceId = endpoint.workspaceId, e.kind = endpoint.kind, e.name = endpoint.name, e.namespace = endpoint.namespace".to_string(),
                 parameters: json!({ "endpoints": route_endpoints }),
             });
     }
@@ -623,7 +623,7 @@ pub fn build_neo4j_topology_statements(
 
     if !database_schemas.is_empty() {
         statements.push(Neo4jStatement {
-                statement: "UNWIND $databaseSchemas AS schema MERGE (d:DatabaseSchema {id: schema.id}) SET d.rawId = schema.rawId, d.agentId = schema.agentId, d.companyId = schema.companyId, d.engine = schema.engine, d.host = schema.host, d.port = schema.port, d.databaseName = schema.databaseName, d.username = schema.username, d.sourceContainerId = schema.sourceContainerId, d.sourceContainerName = schema.sourceContainerName, d.tableCount = schema.tableCount".to_string(),
+                statement: "UNWIND $databaseSchemas AS schema MERGE (d:DatabaseSchema {id: schema.id}) SET d.rawId = schema.rawId, d.agentId = schema.agentId, d.workspaceId = schema.workspaceId, d.engine = schema.engine, d.host = schema.host, d.port = schema.port, d.databaseName = schema.databaseName, d.username = schema.username, d.sourceContainerId = schema.sourceContainerId, d.sourceContainerName = schema.sourceContainerName, d.tableCount = schema.tableCount".to_string(),
                 parameters: json!({ "databaseSchemas": database_schemas }),
             });
     }
@@ -638,8 +638,8 @@ pub fn build_neo4j_topology_statements(
     (statements, node_count)
 }
 
-fn scoped_topology_id(company_id: &str, agent_id: &str, raw_id: &str) -> String {
-    format!("{}:{}:{}", company_id, agent_id, raw_id)
+fn scoped_topology_id(workspace_id: &str, agent_id: &str, raw_id: &str) -> String {
+    format!("{}:{}:{}", workspace_id, agent_id, raw_id)
 }
 
 fn env_pairs(env: &std::collections::BTreeMap<String, String>) -> Vec<String> {

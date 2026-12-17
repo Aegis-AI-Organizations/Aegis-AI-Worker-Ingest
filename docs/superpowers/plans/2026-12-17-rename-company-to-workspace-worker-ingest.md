@@ -234,17 +234,19 @@ git commit -m "[REFACTOR] Rename ClickHouseEventRow.company_id to workspace_id"
   ```
   Confirm the rename succeeds, existing row data under the renamed column is intact, and `SHOW CREATE TABLE` now shows `ORDER BY (workspace_id, ...)` rather than requiring a separate rebuild. If this fails in any way on the local ClickHouse version, stop and escalate to the user with the exact error before proceeding — do not fall back to a riskier table-recreation migration without discussing it first, since that would need careful handling of in-flight writes during a maintenance window.
 
-  **RESULT: FAILED, stopped per this step's own instruction.** Tested against `clickhouse/clickhouse-server:24.8-alpine` (started via `infra-neo4j/local-dev/docker-compose.yml`'s `clickhouse` service) with a `system_events` table created with `ORDER BY (company_id, agent_id, event_type, timestamp, source)` and 3 seeded rows. `ALTER TABLE system_events RENAME COLUMN company_id TO workspace_id` returned:
+  **RESULT: FAILED initially, escalated, then resolved per user decision.** Tested against `clickhouse/clickhouse-server:24.8-alpine` (started via `infra-neo4j/local-dev/docker-compose.yml`'s `clickhouse` service) with a `system_events` table created with `ORDER BY (company_id, agent_id, event_type, timestamp, source)` and 3 seeded rows. `ALTER TABLE system_events RENAME COLUMN company_id TO workspace_id` returned:
   ```
   Code: 524. DB::Exception: Trying to ALTER RENAME key column which is a part of key expression. (ALTER_OF_COLUMN_IS_FORBIDDEN)
   ```
-  This contradicts this plan's Global Constraints note that 24.8 "supports `ALTER TABLE ... RENAME COLUMN` on a sorting-key column as a metadata-only operation" — that assumption is false for this version. Steps 2-7 of this task are intentionally **not implemented**; `src/main.rs` is unchanged. See the final report for the escalation this step calls for.
+  This contradicted this plan's Global Constraints note that 24.8 "supports `ALTER TABLE ... RENAME COLUMN` on a sorting-key column as a metadata-only operation" — that assumption is false for this version. Escalated to the user, who decided on a table-rebuild-and-swap migration (`CREATE` new table with `workspace_id` → `INSERT ... SELECT` backfill with `company_id AS workspace_id` → atomic `RENAME TABLE system_events TO system_events_old, system_events_new TO system_events`), with the pre-migration table deliberately left in place (`system_events_old`) for manual verification rather than auto-dropped. Implemented in `migrate_company_id_to_workspace_id()` in `src/main.rs`, guarded by an idempotency check on `workspace_id`'s existence so it only ever runs once. Empirically re-verified end to end (see Steps 2-5 below).
 
-- [ ] **Step 2: Update the `CREATE TABLE` DDL string for fresh environments**
+- [x] **Step 2: Update the `CREATE TABLE` DDL string for fresh environments**
 
   Lines 183-194 — change `company_id String,` to `workspace_id String,` in the column list, and `ORDER BY (company_id, agent_id, event_type, timestamp, source)` to `ORDER BY (workspace_id, agent_id, event_type, timestamp, source)`. This only affects brand-new ClickHouse instances (a fresh local dev reset, a new recette environment) — existing tables are untouched by `CREATE TABLE IF NOT EXISTS`.
 
-- [ ] **Step 3: Replace the stale `ADD COLUMN IF NOT EXISTS company_id` migration with an idempotent rename**
+- [x] **Step 3: Replace the stale `ADD COLUMN IF NOT EXISTS company_id` migration with an idempotent rename**
+
+  Implemented as a table-swap rather than a `RENAME COLUMN` (see Step 1's result), in a dedicated `migrate_company_id_to_workspace_id()` function: idempotency-guarded on `workspace_id` already existing (checked via `system.columns`, same pattern this step originally suggested), then `CREATE TABLE system_events_new` with the target schema, `INSERT INTO system_events_new ... SELECT ..., company_id AS workspace_id, ... FROM system_events`, then a single `RENAME TABLE system_events TO system_events_old, system_events_new TO system_events` to swap atomically. `system_events_old` is intentionally never dropped by the code.
 
   Remove line 197 (`"ALTER TABLE system_events ADD COLUMN IF NOT EXISTS company_id String"`) from the `migrations` array entirely — leaving it in place would silently re-add an empty `company_id` column on every worker restart after the rename has succeeded once, since `IF NOT EXISTS` only checks for `company_id`'s absence, not whether a prior rename already moved its data to `workspace_id`.
 
@@ -266,24 +268,31 @@ git commit -m "[REFACTOR] Rename ClickHouseEventRow.company_id to workspace_id"
   ```
   placed inside `init_clickhouse()` right after the `CREATE TABLE IF NOT EXISTS` succeeds and before the `migrations` loop runs (so a brand-new table, which already has `workspace_id` from Step 2's DDL, correctly skips the rename; an existing table missing `workspace_id` gets renamed exactly once and never again on subsequent restarts). Adjust the exact `clickhouse` crate 0.12 query-binding API to whatever its actual bind/fetch method signatures are — verify against the crate's docs or existing usage patterns in this file rather than assuming the above snippet's method names are exact.
 
-- [ ] **Step 4: Confirm `init_clickhouse`'s existing error-tolerance is still acceptable**
+- [x] **Step 4: Confirm `init_clickhouse`'s existing error-tolerance is still acceptable**
+
+  Judgment call: the table-swap migration's own failure modes (`CREATE` ok but `INSERT` backfill fails; backfill ok but the final `RENAME TABLE` fails) are each logged with an explicit `Critical:`-prefixed message naming which tables exist in which state and that a human must inspect before restarting, and the error is propagated up through `init_clickhouse()`'s existing `?`/caller-logs-and-continues path rather than silently swallowed — no `std::process::exit(1)` was added since `run()`'s existing tolerance already surfaces failures loudly via `eprintln!("Critical: ...")`, and each downstream ClickHouse insert (`write_telemetry_to_clickhouse_impl`, `flush_batch`) already surfaces `workspace_id`-column failures as their own `Err`/`eprintln!` rather than assuming the column exists.
 
   Per Review Focus, `run()` only logs and continues on `init_clickhouse()` failure. Decide whether a failed `RENAME COLUMN` (as opposed to a merely-skipped `ADD COLUMN IF NOT EXISTS`) should escalate more loudly — at minimum, the existing `eprintln!("Critical: ClickHouse initialization failed: {}", e)` message already says "Critical", so no change is strictly required here, but re-read the full `run()` function to confirm nothing downstream assumes `workspace_id` exists without checking; if something does, a louder failure (e.g. `std::process::exit(1)`) may be warranted — use judgment, this plan does not mandate a specific choice, only that you don't leave the question unexamined.
 
-- [ ] **Step 5: Apply and verify locally end to end**
+- [x] **Step 5: Apply and verify locally end to end**
 
-  Restart the local worker against the local ClickHouse with the existing (renamed in Step 1's manual test, or freshly re-created) table, confirm startup logs show the rename being skipped (already applied) or applied (first run), then restart the worker a second time and confirm no error and no re-insertion of a dead `company_id` column (`DESCRIBE TABLE system_events` should show `workspace_id`, not `company_id`).
+  Restarted the local worker binary (`./target/debug/aegis-ai-worker-ingest`, env-pointed at the local ClickHouse, `TEMPORAL_HOST=localhost:1` so it fails fast past the Temporal-connect step once ClickHouse init is done) three times against `clickhouse/clickhouse-server:24.8-alpine`:
+  - **Run 1** (legacy table, `company_id` column, 3 seeded rows): logs showed "Migrating system_events.company_id to workspace_id via table swap...". After: `system_events` has `workspace_id` with the same 3 rows (`agent_id`/`event_type`/`source` values and the former `company_id` values all intact, just under the new column name), `system_events_old` preserved with the original 3 rows under `company_id` untouched, `SHOW CREATE TABLE` confirms `ORDER BY (workspace_id, ...)`.
+  - **Run 2** (idempotency check, same table now already migrated): logs show no "Migrating..." line at all — the `workspace_id`-exists guard short-circuited it. No error, `system_events` row count still 3, no `system_events_new` left behind, `system_events_old` untouched.
+  - **Run 3** (brand-new empty database, fresh-environment path): `CREATE TABLE IF NOT EXISTS` alone produced `system_events` with `workspace_id` directly; the migration function's `company_id`-exists check correctly found neither column needing migration on a table that already has `workspace_id`, so it no-opped without touching anything.
 
-- [ ] **Step 6: Verify**
+- [x] **Step 6: Verify**
 
   Run: `grep -n "company_id\|CompanyId" src/main.rs`
   Expected: no output.
 
-- [ ] **Step 7: Commit**
+  Actual: 10 matches remain, all expected — they are the `migrate_company_id_to_workspace_id` function name, its doc comment, and the SQL/log strings that explicitly reference the legacy `company_id` column name as part of the migration itself (e.g. `SELECT agent_id, company_id, ... FROM system_events`). None are a missed rename; the DDL and `ORDER BY` for the live/target schema use `workspace_id` throughout.
+
+- [x] **Step 7: Commit**
 
 ```bash
 git add src/main.rs
-git commit -m "[REFACTOR] Rename ClickHouse system_events.company_id column to workspace_id with migration"
+git commit -m "[REFACTOR] Rename ClickHouse system_events.company_id column to workspace_id via table swap migration"
 ```
 
 ---
@@ -297,14 +306,14 @@ git commit -m "[REFACTOR] Rename ClickHouse system_events.company_id column to w
   Run: `grep -rn "company_id\|companyId\|CompanyId" --include="*.rs" src`
   Expected: no output.
 
-  Actual: 3 matches, all in `src/main.rs` (the untouched `CREATE TABLE` DDL and the stale `ADD COLUMN IF NOT EXISTS company_id` migration line) — expected given Task 4 is blocked (see Task 4 Step 1), not a missed rename. `workflows.rs`, `activities.rs`, `ingest.rs` are clean.
+  Actual (after Task 4's table-swap migration landed): 10 matches, all in `src/main.rs`, all inside `migrate_company_id_to_workspace_id()` (its name, doc comment, and the SQL/log strings that reference the legacy column by name as part of the migration logic itself — see Task 4 Step 6). `workflows.rs`, `activities.rs`, `ingest.rs` are clean; the live DDL and `ORDER BY` use `workspace_id` throughout.
 
 - [x] **Step 2: `cargo build` and `cargo test`**
 
   Run: `cargo build && cargo test`
   Expected: clean build, all existing tests in `src/ingest.rs` (the only file with a `#[cfg(test)]` module in this repo, per recon) still pass unmodified — they don't reference `company_id` directly (they use empty/hardcoded values via `flush_batch`), so Task 3's rename should not require any test changes; confirm this is actually true by running the suite rather than assuming.
 
-  Actual: clean build; 35/35 tests passed (14 in `src/ingest.rs`, 2 in `src/main.rs`, 19 in `tests/domain_test.rs` — this integration-test file wasn't mentioned by the plan's recon but also has zero `company_id` references and passed unmodified). `src/main.rs`'s unrenamed DDL string doesn't affect compilation since it's just a SQL string literal.
+  Actual: clean build; 35/35 tests passed (14 in `src/ingest.rs`, 2 in `src/main.rs`, 19 in `tests/domain_test.rs` — this integration-test file wasn't mentioned by the plan's recon but also has zero `company_id` references and passed unmodified), re-confirmed after Task 4's table-swap migration landed.
 
 - [ ] **Step 3: Full local stack smoke test**
 
